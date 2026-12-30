@@ -64,24 +64,24 @@ export const PICTURES = {
     ".....###.....",
     "...#######..."
   ],
-  "crown": [
-    "......#......",
-    "#.....#.....#",
-    "##...###...##",
-    "###..###..###",
-    "####.###.####",
-    "#############",
-    "#############",
-    "#############",
-    ".............",
-    "#############",
-    "#############"
-  ],
-  "tiny cup": [
-    "#####",
-    "#####",
-    ".###.",
-    "..#..",
-    ".###."
-  ]
 };
+
+// A gloved hand pointing with one finger.
+// o = outline, l = light, s = main colour, d = dark, w = white cuff
+export const POINTER = [
+  "....ooo..........",
+  "...ollso.........",
+  "...olsso.........",
+  "...olsso.........",
+  "...olsso.........",
+  "...olssoooooo....",
+  "...olssosdsdsoo..",
+  ".ooolssosdsdsdso.",
+  "olsoolssssssssso.",
+  "olssolssssssssso.",
+  ".olsssssssssssso.",
+  "..olssssssssssso.",
+  "...osssssssssso..",
+  "....ossssssssso..",
+  "....owwwwwwwwwo.."
+];
