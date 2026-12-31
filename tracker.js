@@ -8,6 +8,8 @@ const HAND_LOST_AFTER = 0.6;   // seconds without a hand before we say "no hand"
 // It fits itself to each player (see fitReach), measured in palm lengths, so it
 // feels the same whether you sit close or stand far away.
 const REACH_WIDE = 4.2, REACH_HIGH = 2.9;
+const SETTLE_TIME = 0.8;       // seconds the box takes to settle around a hand that has just arrived
+const NEW_PLAYER = 3;          // seconds without a hand before the box settles again
 const SMALLEST_REACH = 0.25;   // any smaller and camera noise would shake the hammer
 
 // How the hammer follows the hand (tuned against simulated natural hand movements)
@@ -17,11 +19,16 @@ const MOVING = 0.9;            // boards per second that count as fully moving
 const SURPRISE = 0.06;         // a jump this big (in boards) also counts as moving
 const LEARN_SPEED = 1.27;      // how quickly a change of speed is believed
 const CURVE_TIME = 1.38;       // length of each curve, in camera pictures
+const GAP = 0.08;              // seconds without a hand that count as losing sight of it
+const GLIDE_TIME = 0.14;       // after that, glide to the new place this long instead of jumping
 const MOST_AHEAD = 0.035;      // seconds we may guess forward to hide the camera's delay
 
 // Locking on to one hand
 const SAME_HAND = 0.28;        // a hand cannot jump further than this between pictures
 const WAIT_FOR_HAND = 0.5;     // seconds to look for a lost hand before taking another
+
+const DOUBT_AFTER = 0.12;      // seconds of a hand that is not clearly pointing before we look around
+const LOOK_AGAIN = [0.2, 2];   // seconds between those looks: soon at first, then less often
 
 const MODEL_BYTES = 7819105;
 const FINGERTIP = 8;           // MediaPipe numbers the 21 hand points 0 to 20
@@ -55,14 +62,25 @@ class HandMotion {
   speed = 0;
   #moving = 0;                 // 0 = resting, 1 = moving
   #curve = null;               // from place a (speed va) to place b (speed vb)
+  #glide = null;               // after a gap: how far we still are from the hand, shrinking to 0
 
-  reset() { this.value = null; this.speed = 0; this.#moving = 0; }
+  reset() { this.value = null; this.speed = 0; this.#moving = 0; this.#glide = null; }
 
   // seen = the new position, dt = seconds since the last picture, age = how old it is
   update(seen, dt, age) {
     const time = now();
     if (this.value === null) {
       this.value = seen;
+      this.#curve = { start: time, length: 0.001, a: seen, va: 0, b: seen, vb: 0 };
+      return;
+    }
+    if (dt > GAP && Math.abs(seen - this.value) > SURPRISE) {
+      // A fast hand can blur and be lost for a moment. We don't know its speed then,
+      // so start again from the new place, and let the hammer glide over to it.
+      this.#glide = { start: time, from: this.at(time) - seen };
+      this.value = seen;
+      this.speed = 0;
+      this.#moving = 1;
       this.#curve = { start: time, length: 0.001, a: seen, va: 0, b: seen, vb: 0 };
       return;
     }
@@ -76,12 +94,21 @@ class HandMotion {
 
     const length = clamp(dt, 0.016, 0.05) * CURVE_TIME;
     const ahead = Math.min(age * 0.47 + length, MOST_AHEAD);
-    this.#curve = { start: time, length, a: this.at(time), va: this.#speedAt(time),
+    this.#curve = { start: time, length, a: this.#onCurve(time), va: this.#speedAt(time),
                     b: this.value + this.speed * ahead, vb: this.speed };
   }
 
-  // The place on the curve at a moment. After its end, roll on a little and stop.
-  at(time) {
+  // Where the hammer is at a moment.
+  at(time) { return this.#onCurve(time) + this.#stillToGlide(time); }
+
+  #stillToGlide(time) {
+    if (!this.#glide) return 0;
+    const s = (time - this.#glide.start) / GLIDE_TIME;
+    return s >= 1 ? 0 : this.#glide.from * (1 - s * s * (3 - 2 * s));
+  }
+
+  // The place on the curve. After its end, roll on a little and stop.
+  #onCurve(time) {
     const { start, length, a, va, b, vb } = this.#curve, s = (time - start) / length;
     if (s >= 1) return b + vb * 0.05 * (1 - Math.exp(-(s - 1) * length / 0.05));
     const s2 = s * s, s3 = s2 * s;
@@ -110,17 +137,22 @@ export class HandTracker {
   video = document.createElement("video");
   reach = null;                // the reach box: { left, top, w, h }, each from 0 to 1
   #size = 0;                   // palm length, smoothed
+  #doubtSince = null;          // since when the hand we follow does not look right
+  #lookAt = 0;                 // when to look around next
+  #lookGap = LOOK_AGAIN[0];
   #misses = 0;                 // pictures in a row without the hand we follow
   #locked = null;              // the hand we follow: { x, y, side, time }
   #x = new HandMotion();
   #y = new HandMotion();
   #lastSeen = -9;
+  #firstSeen = -9;             // when this player's hand arrived
   #pictureTime = 0;
   #worker = null;
   #busy = false;
   #waiting = null;             // when the newest unsent picture was taken
   #lastSent = 0;
   #lastVideoTime = -1;
+  #handTime = 0;               // when the last picture with our hand in it was taken
   #stream = null;
   #manualLight = false;
 
@@ -224,7 +256,7 @@ export class HandTracker {
     try {
       const picture = await createImageBitmap(video, {
         resizeWidth: 640, resizeHeight: Math.round(640 * video.videoHeight / video.videoWidth) });
-      this.#worker?.postMessage({ picture, time, near: this.#nearHand() }, [picture]);
+      this.#worker?.postMessage({ picture, time, near: this.#nearHand(), look: this.#wantsLook() }, [picture]);
     } catch { this.#busy = false; }
   }
 
@@ -279,10 +311,10 @@ export class HandTracker {
     while (this.#worker) this.cameraFps = await this.#measureCamera(2);
   }
 
-  #useAnswer({ hands, time, took, chip }) {
+  #useAnswer({ hands, others, looked, time, took, chip }) {
     this.#busy = false;
     if (this.#waiting) this.#send();
-    this.took += (took - this.took) * 0.1;
+    if (!looked) this.took += (took - this.took) * 0.1;
     this.chip = chip;
     const pictureTime = time / 1000;
     const dt = clamp(pictureTime - this.#pictureTime, 0.001, 0.2);
@@ -291,8 +323,35 @@ export class HandTracker {
       this.delay += (performance.now() - time - this.delay) * 0.1;
     }
     this.#pictureTime = pictureTime;
-    const points = this.pickHand(hands);
+    if (looked) this.#lookAround(others);
+    const points = this.pickHand(looked && !this.#locked ? others : hands);
     if (points) this.useHand(points, dt);
+  }
+
+  // A good hand to follow: it points, and its wrist is in the picture. A resting hand,
+  // or one that is half cut off, is not.
+  #looksRight(points) { return isPointing(points) && points[0].y < 1 && points[0].y > 0; }
+
+  // Look around in the whole picture? Only if the hand we follow has looked wrong for a
+  // moment, because it takes time.
+  #wantsLook() {
+    const time = now();
+    if (this.#doubtSince === null || time - this.#doubtSince < DOUBT_AFTER || time < this.#lookAt) return false;
+    // A hand that lies still is probably not playing: keep looking often.
+    const still = Math.hypot(this.#x.speed, this.#y.speed) < 0.15;
+    this.#lookGap = still ? LOOK_AGAIN[0] : Math.min(LOOK_AGAIN[1], this.#lookGap * 1.6);
+    this.#lookAt = time + this.#lookGap;
+    return true;
+  }
+
+  // Found a hand that points properly, while ours still does not? Then follow that one.
+  #lookAround(others) {
+    if (!this.#locked || this.#doubtSince === null) return;
+    if (!others.some(({ points }) => this.#looksRight(points))) return;
+    this.#locked = null;                                       // pickHand now chooses again
+    this.#x.reset(); this.#y.reset();
+    this.#size = 0;
+    this.#firstSeen = now();                                   // the box settles around the new hand
   }
 
   #following() { return this.#locked && now() - this.#locked.time < WAIT_FOR_HAND; }
@@ -328,6 +387,10 @@ export class HandTracker {
     }
     if (!best) { this.#misses++; return null; }
     this.#misses = 0;
+    if (this.#looksRight(best.points)) {
+      this.#doubtSince = null;
+      this.#lookGap = LOOK_AGAIN[0];
+    } else this.#doubtSince ??= time;
     this.#locked = { x: best.x, y: best.y, side: best.side, time,
                      size: palmLength(best.points, 16 / 9) };
     return best.points;
@@ -341,7 +404,11 @@ export class HandTracker {
     const x = 1 - points[FINGERTIP].x;                       // 1 - x: like a mirror
     const y = points[FINGERTIP].y;
     this.tip = { x, y };
+    if (!this.reach || now() - this.#lastSeen > NEW_PLAYER) this.#firstSeen = now();
     this.#lastSeen = now();
+    // Seconds since we last saw this hand, also counting pictures without it.
+    dt = clamp(this.#pictureTime - this.#handTime, 0.001, 0.6);
+    this.#handTime = this.#pictureTime;
 
     const aspect = (this.video.videoWidth || 16) / (this.video.videoHeight || 9);
     const size = palmLength(points, aspect);
@@ -354,25 +421,33 @@ export class HandTracker {
   }
 
   // Fit the reach box to this player, on every picture:
-  // 1. Size: a hand far away looks small, so its box is small too.
-  // 2. Place: if the hand goes past an edge, the box slides along with it. So it
-  //    does not matter where you sit, how tall you are or how the screen is tilted.
-  // 3. Limit: the box never goes where the hand would leave the camera's view.
+  // 1. Start: for the first moment, the box settles around the finger.
+  // 2. Size: a hand far away looks small, so its box is small too.
+  // 3. Place: if the finger goes past an edge, the box slides along with it. So the
+  //    finger is always inside, however you sit and however the screen is tilted.
+  // 4. Limit: by itself, the box never grows to where the hand would leave the picture.
   #fitReach(size, aspect, x, y, dt) {
-    this.#size = this.#size ? this.#size + (size - this.#size) * (1 - Math.exp(-0.7 * dt)) : size;
+    const settling = now() - this.#firstSeen < SETTLE_TIME;
+    const speed = settling ? 6 : 0.7;
+    this.#size = this.#size ? this.#size + (size - this.#size) * (1 - Math.exp(-speed * dt)) : size;
     const sideX = Math.min(0.3, 0.75 * this.#size / aspect);               // half a hand
     // Above the fingertip there is nothing; below it is the rest of the hand.
     const above = 0.05, below = Math.min(0.42, 1.5 * this.#size);
     const w = clamp(REACH_WIDE * this.#size / aspect, SMALLEST_REACH, 1 - 2 * sideX);
     const h = clamp(REACH_HIGH * this.#size, SMALLEST_REACH, 1 - above - below);
 
-    const old = this.reach ?? { left: 0.5 - w / 2, top: 0.42 - h / 2, w, h };
-    // Resize around the hand, so that changing the size never moves the hammer.
-    let left = x - clamp((x - old.left) / old.w, 0, 1) * w;
-    let top = y - clamp((y - old.top) / old.h, 0, 1) * h;
-    left = clamp(left, sideX, 1 - sideX - w);
-    top = clamp(top, above, 1 - below - h);
-    this.reach = { left, top, w, h };
+    const old = settling || !this.reach ? { left: x - w / 2, top: y - h / 2, w, h } : this.reach;
+    // One direction at a time: from = the old start of the box, long = its old length.
+    const place = (at, from, long, newLong, first, last) => {
+      // Resize around the finger, so that changing the size never moves the hammer.
+      let start = at - clamp((at - from) / long, 0, 1) * newLong;
+      // Where the finger has already been is fine too, even outside the limits.
+      if (!settling) { first = Math.min(first, from); last = Math.max(last, from + long); }
+      start = clamp(start, first, Math.max(first, last - newLong));
+      return clamp(clamp(start, at - newLong, at), 0, 1 - newLong);        // the finger is always inside
+    };
+    this.reach = { left: place(x, old.left, old.w, w, sideX, 1 - sideX),
+                   top: place(y, old.top, old.h, h, above, 1 - below), w, h };
   }
 
   handVisible() {
